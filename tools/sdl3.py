@@ -14,6 +14,7 @@ VERSION = '3.4.22'
 SOURCE_SHA256 = '60311d7eb782ba4db8dcf29c01c25e04071973a464a31dd96016dcdbe3ec9427'
 WINDOWS = PORT / '.local/sdl3-windows'
 MACOS = PORT / '.local/sdl3-macos'
+IOS = PORT / '.local/ios/sdl'
 
 
 def archive(name, digest):
@@ -66,3 +67,17 @@ def macos():
         subprocess.run(['install_name_tool', '-id', str(library), str(library)], check=True, capture_output=True)
         subprocess.run(['codesign', '--force', '--sign', '-', str(library)], check=True, capture_output=True)
     return fetch.kept(MACOS, f'{VERSION} {fetch.DEPLOYMENT}', make)
+
+
+def ios():
+    """Builds the device's static SDL library."""
+    def make(folder):
+        work = PORT / 'build/sdl3'
+        tree, build = source(work), work / f'ios-{VERSION}'
+        fetch.build(tree, build, '-DCMAKE_SYSTEM_NAME=iOS', '-DCMAKE_OSX_SYSROOT=iphoneos',
+                    '-DCMAKE_OSX_ARCHITECTURES=arm64', '-DCMAKE_OSX_DEPLOYMENT_TARGET=26.0',
+                    '-DCMAKE_IGNORE_PREFIX_PATH=/opt/homebrew;/usr/local', '-DSDL_SHARED=OFF', '-DSDL_STATIC=ON',
+                    '-DSDL_TESTS=OFF', '-DSDL_TEST_LIBRARY=OFF', '-DSDL_EXAMPLES=OFF', '-DSDL_INSTALL=OFF')
+        shutil.copytree(tree / 'include', folder / 'include')
+        shutil.copy2(build / 'libSDL3.a', folder / 'libSDL3.a')
+    return fetch.kept(IOS, f'{VERSION} ios26 arm64', make)

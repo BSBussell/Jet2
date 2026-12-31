@@ -3,6 +3,9 @@
 // SDL's video and events belong to the thread that made the window (the game's), so only that thread may call this.
 // Sizes are in pixels. SDL uses desktop units, which can be larger (the pixel density says how much).
 #include <SDL3/SDL.h>
+#ifdef __APPLE__
+#include <TargetConditionals.h>
+#endif
 #include <windows.h>
 #include <winuser.h>
 #include <algorithm>
@@ -35,9 +38,11 @@ void HostFitWindow();
 void HostMouseMoved(int x, int y);
 bool HostMouseLook();
 
+#if defined(__ANDROID__) || (defined(__APPLE__) && TARGET_OS_IOS)
+void HostInFront(bool front);
+#endif
 #ifdef __ANDROID__
 extern std::atomic<bool> g_surfaceNew;   // host/gpu_vulkan.cpp
-void HostInFront(bool front);            // host/device.cpp
 #endif
 
 // Starts SDL's video when something first needs the monitor or the window
@@ -45,6 +50,17 @@ static void Start() {
 	static bool started;
 	if (started) return;
 	started = true;
+#if defined(__ANDROID__) || (defined(__APPLE__) && TARGET_OS_IOS)
+	SDL_SetHint(SDL_HINT_ORIENTATIONS, "LandscapeLeft LandscapeRight");
+	SDL_SetHint(SDL_HINT_TOUCH_MOUSE_EVENTS, "0");
+#endif
+#if defined(__APPLE__) && TARGET_OS_IOS
+	SDL_AddEventWatch([](void *, SDL_Event * event) {
+		if (event->type == SDL_EVENT_WILL_ENTER_BACKGROUND) HostInFront(false);
+		if (event->type == SDL_EVENT_DID_ENTER_FOREGROUND) HostInFront(true);
+		return true;
+	}, nullptr);
+#endif
 #ifdef __ANDROID__
 	// the on-screen keyboard stays enabled here, and opens only while typing (HostPumpMessages)
 	SDL_SetHint(SDL_HINT_ORIENTATIONS, "LandscapeLeft LandscapeRight");
@@ -80,7 +96,7 @@ static float Density(SDL_DisplayID display) {
 	return mode && mode->pixel_density > 0 ? mode->pixel_density : 1.0f;
 }
 
-#ifdef __APPLE__
+#if defined(__APPLE__) && !TARGET_OS_IOS
 // Height in desktop units of the strip beside a MacBook's notch, or 0. Fullscreen windows don't get it (3456x2168 of
 // a 16-inch screen's 3456x2234), so a picture of the full size would be squashed.
 extern "C" void * objc_getClass(const char * name);
@@ -111,7 +127,7 @@ void HostMonitorSize(int & width, int & height) {
 	float density = mode->pixel_density > 0 ? mode->pixel_density : 1.0f;
 	width = (int)(mode->w * density + 0.5f);
 	height = (int)(mode->h * density + 0.5f);
-#ifdef __APPLE__
+#if defined(__APPLE__) && !TARGET_OS_IOS
 	height -= (int)(NotchStrip(mode->w, mode->h) * density + 0.5);
 #endif
 }
@@ -228,7 +244,9 @@ void HostCreateWindow() {
 	HostSettleSize();
 	HostFitWindow();
 	// always in real pixels, whatever the desktop's scale
-#ifdef __APPLE__
+#if defined(__APPLE__) && TARGET_OS_IOS
+	const SDL_WindowFlags api = SDL_WINDOW_METAL;
+#elif defined(__APPLE__)
 	const SDL_WindowFlags api = getenv("JSRF_RENDERER") && !strcmp(getenv("JSRF_RENDERER"), "vulkan") ? SDL_WINDOW_VULKAN : SDL_WINDOW_METAL;
 #else
 	const SDL_WindowFlags api = SDL_WINDOW_VULKAN;
@@ -261,7 +279,7 @@ void HostCreateWindow() {
 // else one of the chosen size, centred. Waits for the system, because the window's buffers are made at the size it
 // ends up with.
 void HostResizeWindow() {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || (defined(__APPLE__) && TARGET_OS_IOS)
 	g_options.fullscreen = true;   // apps are always fullscreen
 #endif
 	if (HostSpecs()) return;

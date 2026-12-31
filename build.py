@@ -1,4 +1,4 @@
-r"""Builds Jet2 for Windows, macOS, Linux and Android with clang and lld.
+r"""Builds Jet2 for Windows, macOS, Linux, Android and iOS with clang and lld.
 
 The game comes from the Jet2Decomp submodule. Files in src/ replace the submodule's file at the same path. The merged
 tree goes to build/src, where structures get the Xbox's layout (tools/x64rewrite.py), and links with host/ in place of
@@ -325,6 +325,8 @@ JOBS = int(os.environ.get('JOBS', os.cpu_count()))   # parallel compilers
 SYSROOTS = {'x86_64-linux-gnu': PORT / '.local/sysroot-linux-x64'}
 # macOS on Apple silicon. Uses Xcode's SDK and translates SSE to NEON with sse2neon (x64/arm64).
 DARWIN = f'arm64-apple-macos{fetch.DEPLOYMENT}'
+IOS = 'arm64-apple-ios26.0'
+IOS_WORK = PORT / '.local/ios'
 # Android on ARM64 with Google's NDK. The game and launcher are libraries of one app (tools/android.py).
 ANDROID = 'aarch64-linux-android33'
 ANDROID_SDK = Path(os.environ.get('ANDROID_HOME') or Path.home() / 'Library/Android/sdk')
@@ -339,6 +341,8 @@ if MAC and NDK:
 SYSTEM = {DARWIN: 'macos', WINDOWS: 'windows', 'x86_64-linux-gnu': 'linux', ANDROID: 'android'}
 if MAC:
     SYSROOTS[DARWIN] = Path(subprocess.run(['xcrun', '--show-sdk-path'], capture_output=True, text=True).stdout.strip())
+    SYSROOTS[IOS] = Path(subprocess.run(['xcrun', '--sdk', 'iphoneos', '--show-sdk-path'], capture_output=True, text=True).stdout.strip())
+    SYSTEM[IOS] = 'ios'
 
 
 def target_flags(target):
@@ -348,7 +352,7 @@ def target_flags(target):
     if target == WINDOWS:
         return [f'--target={target}', *fetch.RELATIVE, f'--sysroot={SYSROOTS[target]}', '-fgnuc-version=4.2.1', '-D_WIN32_WINNT=0x0A00', '-D_FILE_OFFSET_BITS=64',
                 '-D_POSIX_THREAD_SAFE_FUNCTIONS']
-    if target == DARWIN:
+    if target in (DARWIN, IOS):
         return [f'--target={target}', *fetch.RELATIVE, '-isysroot', str(SYSROOTS[target]), f'-I{X64_FUNCS / "darwin"}',
                 # stop clang claiming to be GCC, which the SDK headers check. Fortified memcpy etc. are macros and
                 # break the game's own declarations.
@@ -379,16 +383,15 @@ def posix_command(target, suffix, flags):
             '-fms-extensions', '-fms-compatibility', '-fms-compatibility-version=19.40', '-fdeclspec', '-fshort-wchar',
             '-Xclang', '-fno-wchar', '-mms-bitfields', *CLANG_FLAGS, '-ferror-limit=30', *own, *os.environ.get('GAME_CFLAGS', '').split(),
             '-include', 'posix.h', '-include', 'ptr32.h', *arm64_includes(target), f'-I{X64_FUNCS / "posix"}', f'-I{X64_FUNCS / "include"}',
-            *(android_includes() if target == ANDROID else []), *VARIANT_FLAGS[VARIANT]]
+            *(libcxx_includes(target) if target in (ANDROID, DARWIN, IOS) else []), *VARIANT_FLAGS[VARIANT]]
 
 
-def android_includes():
-    """Copies of the NDK's C++ headers without the wchar_t overloads, which clash because the game's wchar_t is unsigned
-    short (x64/include/posix.h).
-    """
-    own = OUT / 'ndk-libcxx'
+def libcxx_includes(target):
+    """Remove libc++ wchar_t specializations when the game treats wchar_t as unsigned short."""
+    headers = NDK / 'sysroot/usr/include/c++/v1' if target == ANDROID else SYSROOTS[target] / 'usr/include/c++/v1'
+    own = OUT / f'libcxx-{target}'
     for name in ('__type_traits/is_integral.h', '__functional/hash.h'):
-        text = (NDK / 'sysroot/usr/include/c++/v1' / name).read_text()
+        text = (headers / name).read_text()
         text = text.replace('#if _LIBCPP_HAS_WIDE_CHARACTERS', '#if 0')
         to = own / name
         if not to.exists() or to.read_text() != text:
@@ -423,6 +426,8 @@ def compile_game(target):
     """
     out = OUT / f'obj-{target}{VARIANT}'
     out.mkdir(parents=True, exist_ok=True)
+    if target in (ANDROID, DARWIN, IOS):
+        libcxx_includes(target)
     own_headers = b''.join(f.read_bytes() for f in sorted([*(X64_FUNCS / 'include').glob('*'), *(X64_FUNCS / 'posix').glob('*')]))
     if target == 'x86_64-linux-gnu':
         own_headers += (HOST / 'posix/glibc_compat.h').read_bytes()
@@ -547,11 +552,17 @@ def link(target, objs):
     sysroot = SYSROOTS[target]
     out = OUT / f'host-{target}{VARIANT}'
     out.mkdir(parents=True, exist_ok=True)
+    online_flags = online_defines()
+    online_stamp = out / 'online-flags.sha256'
+    online_hash = hashlib.sha256(repr(online_flags).encode()).hexdigest()
+    if not online_stamp.exists() or online_stamp.read_text() != online_hash:
+        online_stamp.write_text(online_hash)
     clang = [compiler(target, 'clang++'), *target_flags(target), '-stdlib=libc++']
     common = [*clang, '-c', '-g', '-O2', '-fPIC', '-std=c++20', '-fms-extensions', '-fdeclspec', '-ffp-contract=off', '-w',
               '-ferror-limit=40', *([f'-DJET2_{VARIANT[1:].upper()}', f'-I{PORT / "tests"}'] if VARIANT else []), '-DNOMINMAX', f'-DJET2_VERSION="{(PORT / "VERSION").read_text().strip()}"',
-              *online_defines(), *arm64_includes(target), f'-I{HOST / "posix"}', f'-I{HOST}',
+              *online_flags, *arm64_includes(target), f'-I{HOST / "posix"}', f'-I{HOST}',
               *([f'-I{sdl3.macos() / "include"}', f'-I{fetch.spirv_cross() / "include"}'] if target == DARWIN else []),
+              *([f'-I{sdl3.ios() / "include"}'] if target == IOS else []),
               *([f'-I{ANDROID_WORK / "sdl/include"}'] if target == ANDROID else []),
               *([f'-I{sdl3.windows() / "include"}', f'-I{fetch.HEADERS}'] if target == WINDOWS else [])]
     pictures = max(p.stat().st_mtime for p in (PORT / 'hd').glob('*.png'))   # compiled into textures.cpp
@@ -559,11 +570,14 @@ def link(target, objs):
     sources = sorted(HOST.glob('*.cpp')) + sorted((HOST / 'posix').glob('*.cpp'))
     if target == DARWIN:
         sources = sources + sorted(HOST.glob('*.mm'))   # gpu_vulkan.cpp is built too, for JSRF_RENDERER=vulkan
+    if target == IOS:
+        sources = [s for s in sources if s.name not in ('gpu_vulkan.cpp', 'dxc.cpp')]
+        sources += [HOST / 'gpu_metal.mm', PORT / 'ios/entry.cpp', PORT / 'ios/touch.mm']
 
     def host_unit(src):
         # host/ and host/posix/ both have a window.cpp
         obj = out / (('posix_' if src.parent.name == 'posix' else '') + src.stem + '.o')
-        if obj.exists() and obj.stat().st_mtime >= max(src.stat().st_mtime, headers, pictures if src.stem == 'textures' else 0):
+        if obj.exists() and obj.stat().st_mtime >= max(src.stat().st_mtime, headers, online_stamp.stat().st_mtime, pictures if src.stem == 'textures' else 0):
             return obj
         if src.suffix == '.mm':
             # Xcode's clang. LLVM's uses objc_msgSendClass$ stubs, which only Apple's linker can make.
@@ -594,7 +608,8 @@ def link(target, objs):
     folder.mkdir(parents=True, exist_ok=True)
     exe = folder / (EXE or f'Jet2{VARIANT.replace("-", "_")}{".exe" if target == WINDOWS else ""}')
     mac = target == DARWIN
-    if mac:
+    mach = target in (DARWIN, IOS)
+    if mach:
         # ld64 has no --allow-multiple-definition or --wrap. Make the game's symbols weak and rename malloc, free,
         # calloc and realloc to __wrap_ ourselves.
         (out / 'real.c').write_text('#include <stdlib.h>\n' + ''.join(
@@ -638,9 +653,16 @@ def link(target, objs):
 																																																																																						  # which chained fixups can't
 																																																																																						  # handle
                 f'-L{sdl3.MACOS}', '-Wl,-rpath,@executable_path']
-        spirv = fetch.spirv_cross() / 'lib'
-        libs = ['-lSDL3', '-lm', *[str(spirv / f'libspirv-cross-{p}.a') for p in ('c', 'msl', 'hlsl', 'cpp', 'reflect', 'glsl', 'util', 'core')],
-                *[a for f in ('Metal', 'QuartzCore', 'CoreGraphics', 'AppKit', 'IOKit', 'Foundation') for a in ('-framework', f)]]
+        if mac:
+            spirv = fetch.spirv_cross() / 'lib'
+            libs = ['-lSDL3', '-lm', *[str(spirv / f'libspirv-cross-{p}.a') for p in ('c', 'msl', 'hlsl', 'cpp', 'reflect', 'glsl', 'util', 'core')],
+                    *[a for f in ('Metal', 'QuartzCore', 'CoreGraphics', 'AppKit', 'IOKit', 'Foundation') for a in ('-framework', f)]]
+        else:
+            link = [w for w in link if w not in (f'-L{sdl3.MACOS}', '-Wl,-rpath,@executable_path')]
+            libs = [str(sdl3.ios() / 'libSDL3.a'), '-lm', '-ObjC',
+                    *[a for f in ('Metal', 'QuartzCore', 'CoreGraphics', 'UIKit', 'Foundation', 'AudioToolbox', 'AVFoundation',
+                                  'CoreAudio', 'CoreMotion', 'GameController', 'CoreHaptics', 'CoreBluetooth', 'CoreVideo',
+                                  'CoreMedia', 'IOSurface', 'UniformTypeIdentifiers', 'Security', 'OpenGLES') for a in ('-framework', f)]]
         inputs = [*hosts, str(out / 'real.o'), *objs]
         defsym = lambda name, to: f'-Wl,-alias,{to},{name}'
     elif target == ANDROID:
@@ -674,7 +696,7 @@ def link(target, objs):
         return subprocess.run([*link, f'@{rsp}', *libs], capture_output=True, text=True, errors='replace')
 
     def undefined(r):
-        if not mac:
+        if not mach:
             return sorted(set(re.findall(r'undefined symbol: (\S+)', r.stderr)))
         # ld64.lld prints demangled names, so match them to the mangled ones
         said = set(re.findall(r'undefined symbol: (.+)$', r.stderr, re.M))
@@ -693,7 +715,7 @@ def link(target, objs):
         # link missing names to the functions Jet2 says they alias
         nm = subprocess.run([tool('llvm-nm'), '--defined-only', '-g', '-j', f'@{out / "link.rsp"}'], capture_output=True, text=True).stdout
         defined = sorted({l.strip() for l in nm.splitlines() if l.strip() and not l.endswith(':')})
-        filt = lambda names: subprocess.run([tool('llvm-cxxfilt'), *(['--strip-underscore'] if mac else [])], input='\n'.join(names), capture_output=True, text=True).stdout.splitlines()
+        filt = lambda names: subprocess.run([tool('llvm-cxxfilt'), *(['--strip-underscore'] if mach else [])], input='\n'.join(names), capture_output=True, text=True).stdout.splitlines()
         by_key = {}
         for name, text in zip(defined, filt(defined)):
             if '(' in text:
@@ -708,7 +730,7 @@ def link(target, objs):
         text = (SHADOW / 'JSRF/aliases.asm').read_text(encoding='latin-1')
         for c_name, to in re.findall(r'^ALIAS\s*<_(\w+)>\s*=\s*<(\?[^>]+)>', text, re.M):
             key = signature_key(undname([to])[0])
-            c_name = '_' + c_name if mac else c_name   # Mach-O C names start with _
+            c_name = '_' + c_name if mach else c_name   # Mach-O C names start with _
             if c_name in missing and key in by_key:
                 extra.append(defsym(c_name, by_key[key]))
         for name, text in zip(missing, filt(missing)):
@@ -744,10 +766,10 @@ def link(target, objs):
     elif target == WINDOWS:
         beside(sdl3.WINDOWS / 'SDL3.dll', folder / 'SDL3.dll')
         beside(PORT / '.local/dxc-windows/dxcompiler.dll', folder / 'dxcompiler.dll')
-    elif target != ANDROID:   # tools/android.py packs Android's
+    elif target not in (ANDROID, IOS):   # mobile packaging is separate
         beside(fetch.dxc_linux(), folder / 'libdxcompiler.so')
     print(f'linked {exe.relative_to(PORT)}, {len(extra)} aliases, {len(missing)} stubbed')
-    if not VARIANT and not EXE:   # --exe builds only the game
+    if not VARIANT and not EXE and target != IOS:   # --exe builds only the game
         build_launcher(target, out, clang)
     if target == WINDOWS and (PORT / 'server/server.cpp').exists():
         # jet2-server.exe, if its source is here

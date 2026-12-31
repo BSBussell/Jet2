@@ -7,7 +7,11 @@ struct HostOptions {
 	int width = 0, height = 0;  // 0: the desktop's
 	bool widescreen = true;
 	bool fullscreen = true;
+#ifdef __ENVIRONMENT_IPHONE_OS_VERSION_MIN_REQUIRED__
+	int logic = 60;
+#else
 	int logic = 240;            // game ticks a second: 60 (as on the Xbox), 120, 240 or 480
+#endif
 	bool freeLook = true;       // the right stick turns the camera
 	int mouseLook = 1;          // the mouse turns the camera too (needs freeLook)
 	int mouseSens = 100;        // percent
@@ -21,11 +25,21 @@ struct HostOptions {
 	bool noFog = false;
 	int snow = 1;               // on every stage: 0 off, 1 low, 2 high (host/snow.cpp)
 	int anisotropy = 16;        // 1 (off, as on the Xbox), 2, 4, 8 or 16
+#ifdef __ENVIRONMENT_IPHONE_OS_VERSION_MIN_REQUIRED__
+	int msaa = 1;
+	int renderScale = 67;
+#else
 	int msaa = 4;               // samples per pixel: 1 (off, as on the Xbox), 2, 4 or 8
 	int renderScale = 100;      // percent of the resolution to draw at, 33 to 400
+#endif
 	bool originalBoost = false; // the Xbox's boost effect: updated every other frame, over a coarse ghost (boost=1)
+#ifdef __ENVIRONMENT_IPHONE_OS_VERSION_MIN_REQUIRED__
+	int fpsLimit = 60;
+	bool vsync = true;
+#else
 	int fpsLimit = 0;           // 0 shows every tick, else 60 to 480 (HostSkipDraw)
 	bool vsync = false;
+#endif
 	bool hdr = false;           // light brighter than white stays so (host/device.cpp, HdrPicture)
 	int paperWhite = 200;       // brightness of the game's white with HDR, 50 to 500 nits
 	int hdrPeak = 0;            // the display's peak in nits: 0 as it reports, else 400 to 10000

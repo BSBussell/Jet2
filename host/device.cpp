@@ -1,6 +1,12 @@
 // The Xbox D3D8 device on Vulkan, or Metal on a Mac (gpu.h). Draws read D3D__RenderState and D3D__TextureState, which
 // the game keeps current.
 #include <SDL3/SDL_video.h>
+#if defined(__ENVIRONMENT_IPHONE_OS_VERSION_MIN_REQUIRED__)
+#include <SDL3/SDL_events.h>
+#endif
+#ifdef __APPLE__
+#include <TargetConditionals.h>
+#endif
 #include <atomic>
 #include <bit>
 #include <chrono>
@@ -51,7 +57,11 @@ static void AlignedFree(void * p) {
 // With a longer draw distance they write no depth, or they'd hide everything farther away.
 static bool s_backdrop, s_sky;
 extern "C" void HostBackdrop(int on) { s_sky = on; s_backdrop = on && g_options.drawDistance > 5000; }
+#ifdef __ENVIRONMENT_IPHONE_OS_VERSION_MIN_REQUIRED__
+static std::atomic<bool> s_menu;
+#else
 static bool s_menu;   // no gameplay HUD last frame (HostPlaying): 2D stays 4:3
+#endif
 static bool s_stage;  // a stage was up last frame, maybe under a menu (HostStageUp)
 bool HostStageUp();   // host/start.cpp
 
@@ -1747,7 +1757,10 @@ static void InitDevice() {
 	HostCreateWindow();
 	QueryPerformanceFrequency(&s_frequency);
 	QueryPerformanceCounter(&s_start);
-#if defined(__APPLE__)
+#if defined(__APPLE__) && TARGET_OS_IOS
+	g_gpu = !g_window ? nullptr : gpu::CreateMetal(g_window, OutputWidth(), OutputHeight());
+	const char * why = "Could not create the iOS game window.";
+#elif defined(__APPLE__)
 	// JSRF_RENDERER=vulkan uses Vulkan through MoltenVK instead of Metal 4, for comparison
 	if (getenv("JSRF_RENDERER") && !strcmp(getenv("JSRF_RENDERER"), "vulkan")) g_gpu = gpu::CreateVulkan(g_window, OutputWidth(), OutputHeight());
 	else g_gpu = !g_window ? nullptr : gpu::CreateMetal(g_window, OutputWidth(), OutputHeight());
@@ -1999,7 +2012,12 @@ void __stdcall D3DDevice_SetVerticalBlankCallback(void(__cdecl * callback)(XVBla
 
 void __stdcall D3DDevice_BlockUntilVerticalBlank() {
 	if (!s_fast) WaitUntil((floor(Seconds() * REFRESH) + 1) / REFRESH, false);
+#if defined(__ENVIRONMENT_IPHONE_OS_VERSION_MIN_REQUIRED__)
+	// UIKit delivers foreground events through the main run loop.
+	while (WaitForSingleObject(FrontEvent(), 16) == WAIT_TIMEOUT) SDL_PumpEvents();
+#else
 	WaitInFront();
+#endif
 }
 
 void __stdcall D3DDevice_GetRasterStatus(XRasterStatus * status) {
@@ -3661,6 +3679,9 @@ extern "C" JNIEXPORT jint JNICALL Java_org_jet2set_jet2_TouchPad_nativeJoin(JNIE
 // Room for the touch controls (TouchPad.java) and the phone's keyboard. They are placed in heights of the screen, on
 // which the picture can have bars; these give a distance from the screen's side or top in the picture's 640x480 units.
 extern "C" int HostTouchShown(void);    // host/pads.cpp
+#ifdef __ENVIRONMENT_IPHONE_OS_VERSION_MIN_REQUIRED__
+extern "C" bool HostIosMenu() { return s_menu; }
+#endif
 extern "C" float HostKeyboard(void);
 static float ScreenShape(float * fromSide, float * fromTop) {
 	int width = 0, height = 0;

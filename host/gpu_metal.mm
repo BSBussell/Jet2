@@ -12,14 +12,20 @@
 #undef GetCurrentThread
 #import <CoreGraphics/CoreGraphics.h>
 #import <Foundation/Foundation.h>
+#import <TargetConditionals.h>
+#if !TARGET_OS_IOS
 #import <IOKit/IOKitLib.h>
+#include <spirv_cross/spirv_cross_c.h>
+#endif
 #import <Metal/Metal.h>
 #import <QuartzCore/CAMetalLayer.h>
+#ifdef __ENVIRONMENT_IPHONE_OS_VERSION_MIN_REQUIRED__
+void HostIosAttachTouch(SDL_Window *);
+#endif
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_metal.h>
 #include <pthread.h>
 #include <pthread/qos.h>
-#include <spirv_cross/spirv_cross_c.h>
 #include <algorithm>
 #include <atomic>
 #include <map>
@@ -28,6 +34,11 @@
 #include <unordered_map>
 #include <vector>
 
+#if TARGET_OS_IOS
+void HostDecodeBlock(DWORD, const uint8_t *, uint32_t *);
+#endif
+
+#if !TARGET_OS_IOS
 // AppKit's headers declare GetCurrentProcess, and so do ours
 @interface NSScreen : NSObject
 @property (class, readonly) NSScreen * mainScreen;
@@ -37,6 +48,7 @@
 @interface NSWindow : NSObject
 @property (readonly) NSScreen * screen;
 @end
+#endif
 
 // JSRF_GPUTRACE (Metal::Capture): MTL_CAPTURE_ENABLED must be set before the first Metal device, which SDL creates,
 // so set it before main
@@ -59,6 +71,7 @@ MTLPixelFormat PixelFormat(Format f) {
 	case FORMAT_BC1: return MTLPixelFormatBC1_RGBA;
 	case FORMAT_BC2: return MTLPixelFormatBC2_RGBA;
 	case FORMAT_BC3: return MTLPixelFormatBC3_RGBA;
+	case FORMAT_ASTC: return MTLPixelFormatASTC_4x4_LDR;
 	case FORMAT_DEPTH: return DEPTH_FORMAT;
 	case FORMAT_FLOAT16: return MTLPixelFormatRGBA16Float;
 	case FORMAT_HDR10: return MTLPixelFormatRGBA16Float;   // HdrLinear
@@ -253,7 +266,11 @@ class Metal : public Device {
 	Texture * renderColour = nullptr, * renderDepth = nullptr;
 
 	bool Fail(const char * what, NSError * error = nil) {
+#if TARGET_OS_IOS
+		HostFatal("Metal initialization failed: %s%s%s", what, error ? ": " : "", error ? error.localizedDescription.UTF8String : "");
+#else
 		HostLog("metal: %s%s%s", what, error ? ": " : "", error ? error.localizedDescription.UTF8String : "");
+#endif
 		return false;
 	}
 
@@ -271,7 +288,9 @@ class Metal : public Device {
 		device = MTLCreateSystemDefaultDevice();
 		if (!device) return Fail("no Metal device");
 		if (![device supportsFamily:MTLGPUFamilyMetal4]) return Fail("the GPU has no Metal 4");
+#if !TARGET_OS_IOS
 		if (!device.supportsBCTextureCompression) return Fail("the GPU has no BC texture compression");
+#endif
 		queue = [device newMTL4CommandQueue];
 		NSError * error = nil;
 		compiler = [device newCompilerWithDescriptor:[MTL4CompilerDescriptor new] error:&error];
@@ -294,13 +313,18 @@ class Metal : public Device {
 		}
 
 		view = SDL_Metal_CreateView(window);
+#ifdef __ENVIRONMENT_IPHONE_OS_VERSION_MIN_REQUIRED__
+		if (view) ::HostIosAttachTouch(window);
+#endif
 		if (!view) return Fail(SDL_GetError());
 		layer = (__bridge CAMetalLayer *)SDL_Metal_GetLayer(view);
 		layer.device = device;
 		layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
 		layer.framebufferOnly = YES;
 		layer.maximumDrawableCount = 3;
+#if !TARGET_OS_IOS
 		layer.displaySyncEnabled = vsync;
+#endif
 		fetchQueue = dispatch_queue_create("jet2.drawable", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0));
 		// the game's thread: ask for the performance cores
 		pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
@@ -707,7 +731,7 @@ class Metal : public Device {
 			g_spent[SPENT_COMPILE] += HostSeconds() - start;
 			if (!pipeline) {
 				static int logged;
-				if (logged++ < 5) Fail("pipeline failed", error);
+				if (logged++ < 5) HostLog("metal: pipeline failed: %s", error ? error.localizedDescription.UTF8String : "unknown error");
 				return nil;
 			}
 		}
@@ -758,7 +782,10 @@ public:
 		outputWidth = width;
 		outputHeight = height;
 		@autoreleasepool {
-			if (!dxc::Load() || !CreateObjects()) return false;
+#if !TARGET_OS_IOS
+			if (!dxc::Load()) return false;
+#endif
+			if (!CreateObjects()) return false;
 			BeginCommands();
 			uint32_t white = 0xFFFFFFFF;
 			TextureDesc d;
@@ -770,7 +797,41 @@ public:
 
 	const char * Name() override { return "Metal 4"; }
 
+#if TARGET_OS_IOS
+	Texture * CreateDecoded(const TextureDesc & d, const SubData * initial) {
+		TextureDesc plain = d;
+		plain.format = FORMAT_BGRA8;
+		if (!initial) return CreateTexture(plain, nullptr);
+		DWORD format = d.format == FORMAT_BC1 ? 0x0C : d.format == FORMAT_BC2 ? 0x0E : 0x0F;
+		UINT blockBytes = d.format == FORMAT_BC1 ? 8 : 16;
+		UINT levels = d.generateMips ? 1 : d.levels, count = (d.kind == KIND_CUBE ? 6 : 1) * levels;
+		std::vector<std::vector<uint32_t>> pixels(count);
+		std::vector<SubData> data(count);
+		for (UINT i = 0; i < count; i++) {
+			UINT w = std::max(d.width >> i % levels, 1u), h = std::max(d.height >> i % levels, 1u);
+			UINT z = d.kind == KIND_3D ? std::max(d.depth >> i % levels, 1u) : 1;
+			pixels[i].resize((size_t)w * h * z);
+			for (UINT k = 0; k < z; k++)
+				for (UINT by = 0; by < (h + 3) / 4; by++)
+					for (UINT bx = 0; bx < (w + 3) / 4; bx++) {
+						uint32_t block[16];
+						HostDecodeBlock(format, (const uint8_t *)initial[i].data + (size_t)k * initial[i].slicePitch +
+						                        (size_t)by * initial[i].rowPitch + (size_t)bx * blockBytes, block);
+						for (UINT p = 0; p < 16; p++)
+							if (bx * 4 + p % 4 < w && by * 4 + p / 4 < h)
+								pixels[i][((size_t)k * h + by * 4 + p / 4) * w + bx * 4 + p % 4] = block[p];
+					}
+			data[i] = { pixels[i].data(), w * 4, w * h * 4 };
+		}
+		return CreateTexture(plain, data.data());
+	}
+#endif
+
 	Texture * CreateTexture(const TextureDesc & d, const SubData * initial) override {
+#if TARGET_OS_IOS
+		if (!device.supportsBCTextureCompression && d.format >= FORMAT_BC1 && d.format <= FORMAT_BC3)
+			return CreateDecoded(d, initial);
+#endif
 		@autoreleasepool {
 		Texture * t = new Texture;
 		t->format = d.format;
@@ -829,7 +890,7 @@ public:
 			}
 		}
 		if (initial) {
-			bool compressed = d.format >= FORMAT_BC1 && d.format <= FORMAT_BC3;
+			bool compressed = (d.format >= FORMAT_BC1 && d.format <= FORMAT_BC3) || d.format == FORMAT_ASTC;
 			UINT blockBytes = d.format == FORMAT_BC1 ? 8 : 16;
 			UINT layers = d.kind == KIND_CUBE ? 6 : 1;
 			NSUInteger dataLevels = d.generateMips ? 1 : levels;
@@ -962,11 +1023,29 @@ public:
 		}
 	}
 
+	std::wstring MslPath(Stage stage, const std::string & source) {
+		std::wstring path = ShaderCachePath(source, stage == STAGE_VERTEX ? "msl_vs" : "msl_ps", 2);
+#if TARGET_OS_IOS
+		NSString * folder = [[NSBundle mainBundle] resourcePath];
+		const char * utf8 = folder.fileSystemRepresentation;
+		std::string base = std::string(utf8) + "/shaders/";
+		std::wstring name = path.substr(path.find_last_of(L"\\/") + 1);
+		return std::wstring(base.begin(), base.end()) + name;
+#else
+		if (const char * dir = getenv("JET2_IOS_SHADERS")) {
+			std::string base = std::string(dir) + "/";
+			return std::wstring(base.begin(), base.end()) + path.substr(path.find_last_of(L"\\/") + 1);
+		}
+		return path;
+#endif
+	}
+
 	bool ShaderCached(Stage stage, const std::string & source) override {
-		return GetFileAttributesW(ShaderCachePath(source, stage == STAGE_VERTEX ? "msl_vs" : "msl_ps", 2).c_str()) !=
+		return GetFileAttributesW(MslPath(stage, source).c_str()) !=
 		       INVALID_FILE_ATTRIBUTES;
 	}
 
+#if !TARGET_OS_IOS
 	// SPIR-V to MSL, with bindings matching the argument table
 	std::string Msl(Stage stage, const std::vector<uint32_t> & words) {
 		spvc_context context = nullptr;
@@ -981,7 +1060,8 @@ public:
 		    spvc_context_create_compiler(context, SPVC_BACKEND_MSL, ir, SPVC_CAPTURE_MODE_TAKE_OWNERSHIP, &msl) == SPVC_SUCCESS &&
 		    spvc_compiler_create_compiler_options(msl, &options) == SPVC_SUCCESS) {
 			spvc_compiler_options_set_uint(options, SPVC_COMPILER_OPTION_MSL_VERSION, SPVC_MAKE_MSL_VERSION(3, 2, 0));
-			spvc_compiler_options_set_uint(options, SPVC_COMPILER_OPTION_MSL_PLATFORM, SPVC_MSL_PLATFORM_MACOS);
+			spvc_compiler_options_set_uint(options, SPVC_COMPILER_OPTION_MSL_PLATFORM,
+			                               getenv("JET2_IOS_SHADERS") ? SPVC_MSL_PLATFORM_IOS : SPVC_MSL_PLATFORM_MACOS);
 			// points are one pixel, as in D3D
 			spvc_compiler_options_set_bool(options, SPVC_COMPILER_OPTION_MSL_ENABLE_POINT_SIZE_BUILTIN, SPVC_TRUE);
 			spvc_compiler_options_set_bool(options, SPVC_COMPILER_OPTION_MSL_ENABLE_POINT_SIZE_DEFAULT, SPVC_TRUE);
@@ -1008,10 +1088,11 @@ public:
 		spvc_context_destroy(context);
 		return out;
 	}
+#endif
 
 	Shader * CreateShader(Stage stage, const std::string & source, uint16_t attributes) override {
 		@autoreleasepool {
-		std::wstring cached = ShaderCachePath(source, stage == STAGE_VERTEX ? "msl_vs" : "msl_ps", 2);
+		std::wstring cached = MslPath(stage, source);
 		std::string msl;
 		if (FILE * f = _wfopen(cached.c_str(), L"rb")) {
 			fseek(f, 0, SEEK_END);
@@ -1021,6 +1102,11 @@ public:
 			fclose(f);
 		}
 		if (msl.size() < 3 || msl.compare(msl.size() - 3, 3, "}\n\n") || msl.find('\0') != std::string::npos) {
+#if TARGET_OS_IOS
+			HostLog("metal: missing or invalid shader %ls", cached.c_str());
+			HostShaderFailed(source, "The bundled iOS shader is missing or invalid.");
+			return nullptr;
+#else
 			std::vector<uint32_t> words = dxc::Spirv(stage, source, false);
 			if (words.empty()) return nullptr;
 			msl = Msl(stage, words);
@@ -1029,6 +1115,7 @@ public:
 				fwrite(msl.data(), 1, msl.size(), f);
 				fclose(f);
 			}
+#endif
 		}
 		// keep positions exact so shared corners match between draws. Colours don't need it.
 		MTLCompileOptions * options = [MTLCompileOptions new];
@@ -1038,7 +1125,9 @@ public:
 		id<MTLLibrary> library = [device newLibraryWithSource:[NSString stringWithUTF8String:msl.c_str()] options:options error:&error];
 		if (!library) {
 			HostShaderFailed(source, error.localizedDescription.UTF8String);
+#if !TARGET_OS_IOS
 			DeleteFileW(cached.c_str());
+#endif
 			return nullptr;
 		}
 		Shader * shader = new Shader;
@@ -1354,7 +1443,9 @@ public:
 
 	void SetVSync(bool on) override {
 		vsync = on;
+#if !TARGET_OS_IOS
 		layer.displaySyncEnabled = on;
+#endif
 	}
 
 	bool HdrLinear() override { return true; }
@@ -1382,6 +1473,7 @@ public:
 
 }  // namespace
 
+#if !TARGET_OS_IOS
 // The panel's current peak in nits (16.16), or 0. Built-in screens only.
 static float PanelNits() {
 	static io_service_t panel;
@@ -1420,6 +1512,10 @@ bool DisplayHdr(SDL_Window * window, float * peak, float * white) {
 	}
 	return screen.maximumPotentialExtendedDynamicRangeColorComponentValue > 1;
 }
+
+#else
+bool DisplayHdr(SDL_Window *, float *, float *) { return false; }
+#endif
 
 Device * CreateMetal(SDL_Window * window, UINT width, UINT height) {
 	Metal * m = new Metal;

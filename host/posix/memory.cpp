@@ -1,5 +1,8 @@
 // The game's memory, and main. Everything the game is given comes from here ("the arena"), so HostOwns can tell it
 // from library memory: VirtualAlloc, the heap (crt.cpp's malloc) and thread stacks (kernel.cpp).
+#ifdef __APPLE__
+#include <TargetConditionals.h>
+#endif
 #include <windows.h>
 #include <stdio.h>
 #include <string.h>
@@ -332,6 +335,6 @@ int game_main();   // the game's main (x64/include/posix.h)
 #ifdef __ANDROID__
 // called by SDL's activity, on a thread with a large enough stack (tools/android.py)
 extern "C" int SDL_main(int, char **) { return game_main(); }
-#else
+#elif !(defined(__APPLE__) && TARGET_OS_IOS)
 int main() { return game_main(); }
 #endif

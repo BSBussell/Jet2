@@ -7,15 +7,29 @@
 #include "pads.h"
 #include "posix/sys.h"
 void HostLog(const char * format, ...);   // host/log.cpp, or the launcher's
+#if defined(__ANDROID__) || defined(__ENVIRONMENT_IPHONE_OS_VERSION_MIN_REQUIRED__)
+#define TOUCH_PAD
+#include <atomic>
+static std::atomic<bool> s_touched;
+static bool s_touchLast;
+static std::atomic<uint32_t> s_touchButtons;
+static std::atomic<uint64_t> s_touchSticks;
+#endif
+#ifdef __ENVIRONMENT_IPHONE_OS_VERSION_MIN_REQUIRED__
+extern "C" void HostIosTouch(uint32_t buttons, int lx, int ly, int rx, int ry, bool shown) {
+	s_touchButtons = buttons;
+	s_touchSticks = (uint64_t)(uint16_t)lx | (uint64_t)(uint16_t)ly << 16 | (uint64_t)(uint16_t)rx << 32 | (uint64_t)(uint16_t)ry << 48;
+	s_touched = true;
+}
+static std::atomic<bool> s_touchShown;
+extern "C" int HostTouchShown(void) { return s_touchShown; }
+extern "C" float HostKeyboard(void) { return 0; }
+extern "C" void HostIosTouchShown(bool shown) { s_touchShown = shown; }
+#endif
 #ifdef __ANDROID__
 #include <jni.h>
-#include <atomic>
 
 // The touch controls, drawn and read by Jet2's GameActivity (TouchPad). They play on port 0, along with its pad.
-static std::atomic<bool> s_touched;
-static bool s_touchLast;                           // the last press was on the screen, not a pad
-static std::atomic<uint32_t> s_touchButtons;       // 1 << pads::Button
-static std::atomic<uint64_t> s_touchSticks;        // lx, ly, rx, ry, 16 bits each from the lowest
 extern "C" JNIEXPORT void JNICALL Java_org_jet2set_jet2_TouchPad_nativeTouch(JNIEnv *, jclass, jint buttons, jint lx, jint ly, jint rx, jint ry) {
 	s_touchButtons = (uint32_t)buttons;
 	s_touchSticks = (uint64_t)(uint16_t)lx | (uint64_t)(uint16_t)ly << 16 | (uint64_t)(uint16_t)rx << 32 | (uint64_t)(uint16_t)ry << 48;
@@ -37,7 +51,7 @@ float pads::Dragged(bool only) {
 }
 extern "C" int HostTouchShown(void) { return s_touchShown; }
 extern "C" float HostKeyboard(void) { return s_keyboard; }
-#else
+#elif !defined(__ENVIRONMENT_IPHONE_OS_VERSION_MIN_REQUIRED__)
 extern "C" int HostTouchShown(void) { return 0; }
 extern "C" float HostKeyboard(void) { return 0; }
 #endif
@@ -207,10 +221,13 @@ static State ReadPad(int port) {
 
 State Read(int port) {
 	State s = ReadPad(port);
-#ifdef __ANDROID__
+#ifdef TOUCH_PAD
 	if (port == 0 && s_touched) {
 		uint32_t buttons = s_touchButtons;
-		uint64_t sticks = s_dragOnly ? 0 : s_touchSticks.load();
+		uint64_t sticks = s_touchSticks.load();
+#ifdef __ANDROID__
+		if (s_dragOnly) sticks = 0;
+#endif
 		if (buttons || sticks) s_touchLast = true;
 		else if (s.buttons) s_touchLast = false;
 		s.connected = true;
@@ -226,7 +243,7 @@ State Read(int port) {
 }
 
 bool Connected(int port) {
-#ifdef __ANDROID__
+#ifdef TOUCH_PAD
 	if (port == 0 && s_touched) return true;
 #endif
 	if (port < 0 || port > 3 || !s_started) return false;
@@ -239,7 +256,7 @@ int PlayStation(int port) {
 	static const char * test = getenv("JSRF_PLAYSTATION");
 	if (test) return atoi(test);
 #endif
-#ifdef __ANDROID__
+#ifdef TOUCH_PAD
 	if (port == 0 && s_touchLast) return 0;   // the touch buttons are the Xbox's
 #endif
 	if (port < 0 || port > 3 || !s_started || !s_pads[port]) return 0;

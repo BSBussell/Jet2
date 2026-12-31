@@ -1,3 +1,7 @@
+#ifdef __ENVIRONMENT_IPHONE_OS_VERSION_MIN_REQUIRED__
+#include <atomic>
+#include <os/log.h>
+#endif
 #include <windows.h>
 #ifdef __ANDROID__
 #include <android/log.h>
@@ -267,7 +271,16 @@ static FILE * OpenLog() {
 	return Started(fopen("jsrf.log", "w"));
 }
 
+#ifdef __ENVIRONMENT_IPHONE_OS_VERSION_MIN_REQUIRED__
+static std::atomic<bool> s_logReady;
+void HostLogReady() { s_logReady = true; }
+#endif
+
 static FILE * LogFile() {
+#ifdef __ENVIRONMENT_IPHONE_OS_VERSION_MIN_REQUIRED__
+	// Static constructors can log before SDL enters the writable app directory.
+	if (!s_logReady) return nullptr;
+#endif
 	static FILE * file = OpenLog();
 	return file;
 }
@@ -294,7 +307,9 @@ static void Print(const char * format, va_list args) {
 	FILE * file = LogFile();
 	char line[2048];
 	vsnprintf(line, sizeof line, format, args);
-#ifdef __ANDROID__
+#ifdef __ENVIRONMENT_IPHONE_OS_VERSION_MIN_REQUIRED__
+	os_log(OS_LOG_DEFAULT, "%{public}s", line);
+#elif defined(__ANDROID__)
 	__android_log_write(ANDROID_LOG_INFO, "Jet2", line);   // apps have no standard output, so use logcat
 #else
 	printf("%s\n", line);
